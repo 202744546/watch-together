@@ -165,7 +165,7 @@ footer{text-align:center;color:#9ca3af;font-size:12px;padding:10px 0 30px;line-h
 
 <header>
   <div class="header-in">
-    <div class="logo"><span class="dot">▶</span>一起看视频 <span id="verTag" style="font-size:11px;color:#9ca3af;font-weight:400">v3.4</span></div>
+    <div class="logo"><span class="dot">▶</span>一起看视频 <span id="verTag" style="font-size:11px;color:#9ca3af;font-weight:400">v3.5</span></div>
     <div id="headerRoom" class="header-badge hidden">
       <span class="status-dot" id="statusDot"></span>
       房间 <b id="roomIdText"></b>
@@ -249,6 +249,7 @@ footer{text-align:center;color:#9ca3af;font-size:12px;padding:10px 0 30px;line-h
           <b>邀请链接：</b>链接只含房间号，不泄露你在看的视频；朋友打开后自动对齐当前画面<br>
           <b>创建锁：</b>创建房间需要创建码（仅首次输入，本设备永久记住）；普通设备只能通过房间号加入，防止朋友随手乱建房间<br>
           <b>成员管理：</b>主持人可禁言（不能说话）、禁听（听不到别人）、移出成员；成员可「分享画面」作为副屏<br>
+          <b>屏幕共享：</b>房间内任何人可点「🖥️ 共享屏幕」把电脑屏幕/窗口实时共享给全房间（需电脑 Chrome/Edge；会议式画面，与视频同步独立互不干扰）<br>
           <b>通用：</b>支持文字聊天与语音通话；主持人可开放「成员控制」让朋友也能同步画面<br><br>
         <span class="alert">语音与串流需 HTTPS 环境（本地双击打开时不可用）；本地文件不会上传网络，只同步播放进度。</span>
       </div>
@@ -334,6 +335,12 @@ footer{text-align:center;color:#9ca3af;font-size:12px;padding:10px 0 30px;line-h
             <button class="btn ghost" id="btnMain" onclick="toggleMainShare()">⏹ 停止推流</button>
           </div>
         </div>
+
+        <!-- 屏幕共享（全员可用） -->
+        <div class="perm-row" style="margin-top:12px">
+          <button class="btn ghost" id="btnScreen" onclick="toggleScreenShare()">🖥️ 共享屏幕</button>
+        </div>
+        <div style="font-size:11px;color:#94a3b8;margin-top:4px">把你的屏幕/窗口实时共享给房间成员（会议式画面，需电脑 Chrome/Edge；人多时对上行带宽有要求）</div>
 
         <!-- 语音 -->
         <div class="panel-title mt" style="margin-top:18px">语音通话 <span class="tag" id="audioEnvTag"></span></div>
@@ -477,10 +484,12 @@ const S = {
   ownerName:'',         // 等待推流的持有者昵称（提示用）
   mainOn:false,         // 成员：我是否正在把画面推上主画面（播放列表本地文件项联动）
   mainStream:null,       // 成员：主画面推流用的流
-  viewingStream:false    // 我正在观看某人推流的主画面
+  viewingStream:false,   // 我正在观看某人推流的主画面
+  screenOn:false,        // 我正在共享屏幕
+  screenStream:null      // 屏幕共享采集的流
 };
 const ROOM_PREFIX = 'yk-sync-';
-const APP_VERSION = 'v3.4';
+const APP_VERSION = 'v3.5';
 /* WebRTC 打洞服务器：优先国内 STUN（腾讯/B站/CDNBye），备选 Google STUN + 免费 TURN 兼底 */
 const RTC_CONFIG = {
   iceServers: [
@@ -1041,6 +1050,7 @@ function renderAccess(){
   $('btnPerm').textContent = S.perm ? '🔒 关闭成员控制' : '🔓 允许成员控制';
   updateShareBtn();
   updateMainBtn();
+  updateScreenBtn();
 }
 function togglePerm(){
   if(!S.host) return;
@@ -1218,7 +1228,8 @@ const AUD = {
   streamCallIn:null,  // 成员：接收到的推流连接
   mainOut:{},     // 成员主画面推流：我发起的连接（peerId -> call，播放列表本地文件项联动）
   shareOut:{},    // 成员分享：我发起的分享连接（peerId -> call）
-  shareIn:{}      // 成员分享：我接收的分享连接（sharerPeerId -> call）
+  shareIn:{},     // 成员分享：我接收的分享连接（sharerPeerId -> call）
+  screenCalls:{}  // 屏幕共享：我发起的连接（peerId -> call）
 };
 function isLimitedBrowser(){
   const ua = navigator.userAgent || '';
@@ -1553,13 +1564,90 @@ function applyStreamView(on, name){
     $('streamVideo').classList.remove('hidden');
     $('localVideo').classList.add('hidden');
     $('filePick').classList.add('hidden');
-    $('playState').textContent = '📡 正在看 '+(name||'成员')+' 推流的画面（播放/暂停由主持人控制）';
+    $('playState').textContent = '📡 正在看 '+(name||'成员')+' 的画面（播放/暂停由主持人控制）';
   }else{
     $('streamVideo').classList.add('hidden');
     try{ $('streamVideo').srcObject = null; }catch(e){}
     if(S.fileReady){ $('localVideo').classList.remove('hidden'); $('playState').textContent = '已切回自己的画面'; }
     else if(S.mode==='local'){ $('filePick').classList.remove('hidden'); }
   }
+}
+/* ================= 屏幕共享（全员可用；会议式实时画面，非同步视频） ================= */
+async function toggleScreenShare(){
+  if(S.screenOn){ stopScreenShare(); return; }
+  // 能力检测：移动端/不支持的浏览器
+  if(!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia){
+    toast(isMobileBrowser() ? '手机浏览器暂不支持屏幕共享，请用电脑 Chrome/Edge' : '当前浏览器不支持屏幕共享', 5000);
+    return;
+  }
+  if(isMobileBrowser()){ toast('手机浏览器暂不支持屏幕共享，请用电脑 Chrome/Edge', 5000); return; }
+  const targets = voiceTargets().filter(m => isDataOpen(m.peerId));
+  if(targets.length === 0){ toast('房间里暂时没有其他在线成员'); return; }
+  let stream = null;
+  try{
+    stream = await navigator.mediaDevices.getDisplayMedia({
+      video: { frameRate: { ideal: 15 } },
+      audio: false   // 屏幕声音共享需要勾选"分享标签页声音"，多数场景不需要；保持关闭降低带宽
+    });
+  }catch(e){
+    if(e && (e.name==='NotAllowedError' || e.name==='PermissionDeniedError')) toast('已取消屏幕共享');
+    else toast('无法获取屏幕画面：'+(e&&e.name||'未知错误'), 5000);
+    return;
+  }
+  S.screenStream = stream;
+  S.screenOn = true;
+  updateScreenBtn();
+  showScreenPreview(stream);
+  // 用户点浏览器原生"停止共享"横幅时同步收尾
+  stream.getVideoTracks().forEach(tr => { tr.onended = ()=>{ if(S.screenOn) stopScreenShare(); }; });
+  // 兜底轮询：个别浏览器/环境下 onended 不触发（如自动化测试的 fake 流），300ms 轮询轨道状态
+  const guardTimer = setInterval(()=>{
+    if(!S.screenOn){ clearInterval(guardTimer); return; }
+    const tr2 = S.screenStream && S.screenStream.getVideoTracks()[0];
+    if(!tr2 || tr2.readyState === 'ended'){ clearInterval(guardTimer); if(S.screenOn) stopScreenShare(); }
+  }, 300);
+  try{
+    targets.forEach(m => {
+      const call = S.peer.call(m.peerId, stream, {metadata:{type:'stream', name:S.myName+'（屏幕）', by:S.peerId}});
+      AUD.screenCalls[m.peerId] = call;
+      call.on('close', ()=>{ delete AUD.screenCalls[m.peerId]; });
+      call.on('error', ()=>{ delete AUD.screenCalls[m.peerId]; });
+    });
+  }catch(e){}
+  toast('屏幕共享已开启：房间成员都能看到你选的画面');
+}
+function stopScreenShare(){
+  if(!S.screenOn) return;
+  S.screenOn = false;
+  try{ S.screenStream && S.screenStream.getTracks().forEach(t=>t.stop()); }catch(e){}
+  S.screenStream = null;
+  for(const pid in AUD.screenCalls){ try{ AUD.screenCalls[pid].close(); }catch(e){} }
+  AUD.screenCalls = {};
+  hideScreenPreview();
+  updateScreenBtn();
+  toast('已停止屏幕共享');
+}
+function updateScreenBtn(){
+  const b = document.getElementById('btnScreen');
+  if(!b) return;
+  b.textContent = S.screenOn ? '⏹ 停止共享屏幕' : '🖥️ 共享屏幕';
+}
+/* 共享者本地小窗预览：知道自己在共享什么（防漏隐私） */
+function showScreenPreview(stream){
+  const tray = $('shareTray');
+  removeShareCard('screen-preview');
+  const card = document.createElement('div');
+  card.className = 'share-card';
+  card.id = 'shareCard-screen-preview';
+  card.innerHTML = '<video autoplay playsinline muted></video><span class="share-live">屏幕</span><span class="share-name">我的屏幕（共享中）</span>';
+  const video = card.querySelector('video');
+  video.srcObject = stream;
+  const p = video.play(); if(p && p.catch) p.catch(()=>{});
+  card.onclick = null;   // 预览窗点击不放大（放大反而干扰）
+  tray.appendChild(card);
+}
+function hideScreenPreview(){
+  removeShareCard('screen-preview');
 }
 function closeMic(){
   try{ AUD.mic && AUD.mic.getTracks().forEach(t=>t.stop()); }catch(e){}
@@ -2011,6 +2099,7 @@ function switchVideo(spec, file){
   if(S.streamOn) stopStreaming();
   if(S.sharing) stopShare();   // 我正在分享画面时切换视频：先停分享（旧画面作废）
   if(S.mainOn) stopMainShare();   // 我的主画面推流同样作废
+  if(S.screenOn) stopScreenShare();   // 屏幕共享不随视频切换自动停：屏幕内容独立于视频，但为避免混乱也一并提示
   S.curT = 0; S.lastPlaying = false;
   clockSet(0, false);
   S._synced = false;   // 成员端下次 state 时也无需重建 bili 播放器（由 switch 消息处理）
@@ -2057,7 +2146,7 @@ function switchVideo(spec, file){
 function onSwitchVideo(d){
   if(S.host) return;
   if(S.streamOn){ S.streamOn = false; $('streamVideo').classList.add('hidden'); try{ $('streamVideo').srcObject = null; }catch(e){} }
-  if(S.mainOn) stopMainShare();   // 主持人切到新视频：我的旧主画面推流作废
+  if(S.mainOn) stopMainShare();   // 主持人切到新视频：我的旧主画面推流作废（屏幕共享保留——它独立于视频内容）
   S.curT = 0; S.lastPlaying = false;
   clockSet(0, false);
   S._synced = false;
@@ -2247,6 +2336,7 @@ function setStatus(ok){
   $('statusDot').className = 'status-dot' + (ok?' on':'');
 }
 function goHome(){
+  if(S.screenOn) stopScreenShare();   // 退出房间停屏幕共享（点亮浏览器标签上的共享标识）
   if(S.peer){ try{S.peer.destroy();}catch(e){} }
   location.hash = '';
   location.reload();
